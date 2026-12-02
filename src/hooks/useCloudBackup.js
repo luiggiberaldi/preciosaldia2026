@@ -14,6 +14,7 @@ import {
     buildSupplierInvoicesSyncPlan,
     projectSyncPayload,
 } from './useCloudSync';
+import { PURCHASES_SYNC_BASE_KEY, buildPurchasesSyncPlan } from '../utils/purchasesSyncFamily';
 import { AUDIT_SYNC_BASE_KEY, buildAuditSyncPlan } from '../utils/auditSyncFamily';
 import { ensureDeviceSessionRegistered } from '../utils/deviceIdentity';
 import { ensureSupervisorSession } from '../services/supervisorAuth';
@@ -175,6 +176,18 @@ export function useCloudBackup({
                 // familia (un doc por año; nunca el doc base monolítico).
                 if (key === SUPPLIER_INVOICES_SYNC_BASE_KEY) {
                     for (const slice of buildSupplierInvoicesSyncPlan(value)) {
+                        syncPayloads.push(buildSyncDocumentRow({
+                            deviceId,
+                            collection: 'store',
+                            docId: slice.docId,
+                            data: { payload: slice.records },
+                        }));
+                    }
+                    continue;
+                }
+                // Compras de mercancía: familia por mes (nunca el doc base monolítico).
+                if (key === PURCHASES_SYNC_BASE_KEY) {
+                    for (const slice of buildPurchasesSyncPlan(value)) {
                         syncPayloads.push(buildSyncDocumentRow({
                             deviceId,
                             collection: 'store',

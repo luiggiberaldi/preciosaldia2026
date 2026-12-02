@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { storageService } from '../utils/storageService';
 import { MERCHANDISE_PURCHASES_KEY, removePurchase, upsertPurchase } from '../utils/merchandisePurchases';
+import { withLock } from '../utils/withLock';
 import { logEvent } from '../services/auditService';
 import { useAuthStore } from './store/useAuthStore';
 
@@ -33,11 +34,14 @@ export function useMerchandisePurchases({ enabled = true } = {}) {
         };
     }, [enabled]);
 
-    // Siempre sobre lo guardado (no sobre el estado de React): otra pestaña o
-    // el sync pudo escribir entre medio.
+    // Siempre sobre lo guardado (no sobre el estado de React) y bajo pos_write_lock:
+    // otra pestaña, el sync o una orden remota del Supervisor pudo escribir entre medio.
     const savePurchase = useCallback(async (purchase, { isEdit = false } = {}) => {
-        const next = upsertPurchase(await readList(), purchase);
-        await storageService.setItem(MERCHANDISE_PURCHASES_KEY, next);
+        const next = await withLock('pos_write_lock', async () => {
+            const list = upsertPurchase(await readList(), purchase);
+            await storageService.setItem(MERCHANDISE_PURCHASES_KEY, list);
+            return list;
+        });
         setPurchases(next);
         logEvent(
             'PROVEEDOR',
@@ -48,8 +52,11 @@ export function useMerchandisePurchases({ enabled = true } = {}) {
     }, []);
 
     const deletePurchase = useCallback(async (purchase) => {
-        const next = removePurchase(await readList(), purchase.id);
-        await storageService.setItem(MERCHANDISE_PURCHASES_KEY, next);
+        const next = await withLock('pos_write_lock', async () => {
+            const list = removePurchase(await readList(), purchase.id);
+            await storageService.setItem(MERCHANDISE_PURCHASES_KEY, list);
+            return list;
+        });
         setPurchases(next);
         logEvent(
             'PROVEEDOR',

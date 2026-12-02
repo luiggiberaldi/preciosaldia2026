@@ -51,6 +51,7 @@ describe('resetPOSDataToEmpty (F3: snapshot vacío publicable)', () => {
             // proveedores (sin esto, el monitor conserva facturas fantasma).
             'bodega_suppliers_v1',
             'bodega_supplier_invoices_v1',
+            'bodega_merchandise_purchases_v1',
         ]);
         expect(idbStore.entries.size).toBe(EMPTY_SNAPSHOT_KEYS.length);
     });

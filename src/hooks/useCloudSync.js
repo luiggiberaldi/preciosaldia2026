@@ -770,7 +770,7 @@ function hasPriorSyncEvidence() {
 // Fase F3: claves del snapshot crítico. `[]` es un estado PUBLICABLE (vacío
 // confirmado); `null` (clave ausente) NO se publica. Esa distinción es la que
 // permite purgar el estado fantasma desde un POS vacío.
-export const EMPTY_SNAPSHOT_KEYS = ['bodega_sales_v1', 'bodega_products_v1', 'bodega_customers_v1', 'bodega_customer_ledger_v1', 'bodega_accounts_v2', 'bodega_suppliers_v1', 'bodega_supplier_invoices_v1'];
+export const EMPTY_SNAPSHOT_KEYS = ['bodega_sales_v1', 'bodega_products_v1', 'bodega_customers_v1', 'bodega_customer_ledger_v1', 'bodega_accounts_v2', 'bodega_suppliers_v1', 'bodega_supplier_invoices_v1', 'bodega_merchandise_purchases_v1'];
 
 // ─── Estado Global del Motor ───────────────────────────────────────────────
 let globalSubscription = null;
@@ -908,7 +908,7 @@ export const pushCloudSync = async (key, value, forceUnconditional = false, allo
 
     // Compras de mercancía: una compra nueva solo reescribe SU mes.
     if (key === PURCHASES_SYNC_BASE_KEY) {
-        return pushPurchasesFamilySync(value, { stampDeviceId, hashKey, currentHash });
+        return pushPurchasesFamilySync(value, { stampDeviceId, forceUnconditional, hashKey, currentHash });
     }
 
     // Plan de egress Realtime F1: el audit log se publica por franjas de 2 h.
@@ -1194,7 +1194,7 @@ async function pushSupplierInvoicesFamilySync(value, { stampDeviceId, hashKey, c
  * facturas: diff por hash de cada mes y tumba `[]` para un mes que se vació
  * (solo si este equipo lo publicó antes).
  */
-async function pushPurchasesFamilySync(value, { stampDeviceId, hashKey, currentHash }) {
+async function pushPurchasesFamilySync(value, { stampDeviceId, forceUnconditional = false, hashKey, currentHash }) {
     const list = Array.isArray(value) ? value : null;
     if (!list) return { ok: false, skipped: false, error: 'Documento de compras inválido' };
 
@@ -1206,7 +1206,7 @@ async function pushPurchasesFamilySync(value, { stampDeviceId, hashKey, currentH
     for (const slice of plan) {
         const sliceHash = quickHash(slice.records);
         const sliceHashKey = LAST_PUSH_HASH_PREFIX + slice.docId;
-        if (localStorage.getItem(sliceHashKey) === sliceHash) continue;
+        if (!forceUnconditional && localStorage.getItem(sliceHashKey) === sliceHash) continue;
         const result = await upsertSyncDocument(stampDeviceId, slice.docId, slice.records);
         if (!result.ok) return { ok: false, skipped: false, error: result.error, published };
         localStorage.setItem(sliceHashKey, sliceHash);
@@ -1220,7 +1220,7 @@ async function pushPurchasesFamilySync(value, { stampDeviceId, hashKey, currentH
     for (const docId of readPurchasesSyncTrackedIds()) {
         if (plannedIds.has(docId)) continue;
         const sliceHashKey = LAST_PUSH_HASH_PREFIX + docId;
-        if (localStorage.getItem(sliceHashKey) === emptyHash) continue;
+        if (!forceUnconditional && localStorage.getItem(sliceHashKey) === emptyHash) continue;
         const result = await upsertSyncDocument(stampDeviceId, docId, []);
         if (!result.ok) return { ok: false, skipped: false, error: result.error, published };
         localStorage.setItem(sliceHashKey, emptyHash);

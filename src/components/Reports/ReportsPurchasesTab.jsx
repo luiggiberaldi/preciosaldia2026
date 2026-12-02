@@ -40,6 +40,7 @@ export default function ReportsPurchasesTab({
     const [form, setForm] = useState(EMPTY_FORM);
     const [editing, setEditing] = useState(null);
     const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
     const [saving, setSaving] = useState(false);
     const [deleteTarget, setDeleteTarget] = useState(null);
     // Días abiertos por defecto: los botones de editar/borrar quedan a la vista.
@@ -56,6 +57,7 @@ export default function ReportsPurchasesTab({
         setForm(EMPTY_FORM);
         setEditing(null);
         setError(null);
+        setNotice(null);
     };
 
     const submit = async (event) => {
@@ -64,15 +66,28 @@ export default function ReportsPurchasesTab({
         // Al corregir se conserva la tasa original de la compra.
         const useRate = editing && form.currency === editing.currency && editing.rate > 0 ? editing.rate : rate;
         const result = buildPurchase({ date, ...form, rate: useRate, previous: editing || undefined });
-        if (!result.ok) { setError(result.error); return; }
+        if (!result.ok) { setError(result.error); setNotice(null); return; }
         triggerHaptic?.();
         setSaving(true);
+        setNotice(null);
         try {
             // `false` = no se pudo (p. ej. el supervisor sin conexión): se
             // conserva lo escrito para reintentar.
-            const saved = await onSave?.(result.purchase, { isEdit: Boolean(editing) });
+            const wasEdit = Boolean(editing);
+            const savedPurchase = result.purchase;
+            const saved = await onSave?.(savedPurchase, { isEdit: wasEdit });
             if (saved === false) return;
+            const outOfRange = Boolean((from && savedPurchase.date < from) || (to && savedPurchase.date > to));
             resetForm();
+            setNotice(outOfRange
+                ? {
+                    tone: 'amber',
+                    text: `Compra guardada (${savedPurchase.date}), fuera del período mostrado (${rangeLabel(from, to)}). Cambia el filtro de fechas arriba para verla.`,
+                }
+                : {
+                    tone: 'emerald',
+                    text: wasEdit ? 'Compra actualizada.' : 'Compra guardada.',
+                });
             supplierRef.current?.focus();
         } catch (saveError) {
             setError(saveError?.message || 'No se pudo guardar la compra');
@@ -92,6 +107,7 @@ export default function ReportsPurchasesTab({
             note: purchase.note || '',
         });
         setError(null);
+        setNotice(null);
         supplierRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
         supplierRef.current?.focus();
     };
@@ -217,6 +233,15 @@ export default function ReportsPurchasesTab({
                         </span>
                         {error && <span role="alert" className="font-bold text-red-600">{error}</span>}
                         {!error && formDisabledReason && <span role="alert" className="font-bold text-amber-700">{formDisabledReason}</span>}
+                        {!error && !formDisabledReason && notice && (
+                            <span
+                                role="status"
+                                data-testid="purchase-notice"
+                                className={`font-bold ${notice.tone === 'amber' ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}
+                            >
+                                {notice.text}
+                            </span>
+                        )}
                     </div>
                 </form>
             )}

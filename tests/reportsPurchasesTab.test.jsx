@@ -46,6 +46,22 @@ describe('ReportsPurchasesTab', () => {
         expect(purchase).toMatchObject({ date: today, supplier: 'Colorantes', amountUsd: 37, currency: 'USD', rate: 40 });
         expect(meta).toEqual({ isEdit: false });
         expect(input('Proveedor').value).toBe('');
+        expect(container.querySelector('[role="status"]').textContent).toContain('Compra guardada');
+    });
+
+    it('avisa si la compra se guardó con fecha fuera del período visible', async () => {
+        const onSave = vi.fn(async () => {});
+        await render({ onSave });
+        await act(async () => {
+            type(input('Fecha de la compra'), '2026-01-15');
+            type(input('Proveedor'), 'Harina Pan');
+            type(input('Monto'), '25');
+        });
+        await act(async () => { container.querySelector('[data-testid="purchase-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+        expect(onSave).toHaveBeenCalledTimes(1);
+        const status = container.querySelector('[role="status"]').textContent;
+        expect(status).toContain('Compra guardada (2026-01-15)');
+        expect(status).toContain('fuera del período mostrado');
     });
 
     it('en Bs convierte con la tasa; sin datos muestra el error', async () => {

@@ -1,4 +1,5 @@
 // Compras de mercancía: núcleo (validación, totales) y familia de sync por mes.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 
 // jsPDF real, pero registrando textos y sin descargar el archivo.
@@ -159,6 +160,19 @@ describe('familia de sync por mes', () => {
         expect(validateSupervisorSyncDocument(PURCHASES_SYNC_BASE_KEY, [oct]).valid).toBe(true);
         expect(validateSupervisorSyncDocument(PURCHASES_SYNC_BASE_KEY, { oct }).valid).toBe(false);
         expect(IDB_KEYS).toContain(PURCHASES_SYNC_BASE_KEY);
+    });
+
+    it('uploadLocalBackup parte las compras por mes y pushPurchasesFamilySync respeta forceUnconditional', () => {
+        const cloudBackupSrc = readFileSync('src/hooks/useCloudBackup.js', 'utf8');
+        expect(cloudBackupSrc).toContain('PURCHASES_SYNC_BASE_KEY');
+        expect(cloudBackupSrc).toContain('buildPurchasesSyncPlan');
+
+        const cloudSyncSrc = readFileSync('src/hooks/useCloudSync.js', 'utf8');
+        expect(cloudSyncSrc).toMatch(/pushPurchasesFamilySync\(value,\s*\{[^}]*forceUnconditional/);
+        expect(cloudSyncSrc).toMatch(/if\s*\(!forceUnconditional\s*&&\s*localStorage\.getItem\(sliceHashKey\)\s*===\s*sliceHash\)/);
+
+        const hookSrc = readFileSync('src/hooks/useMerchandisePurchases.js', 'utf8');
+        expect(hookSrc).toContain("withLock('pos_write_lock'");
     });
 });
 
