@@ -172,16 +172,14 @@ export default async function handler(req, res) {
         const payload = JSON.stringify({
             model: INVOICE_VISION_MODEL,
             temperature: 0.1,
-            max_tokens: 3000,
-            response_format: { type: 'json_object' },
+            max_tokens: 2048,
             messages: [
-                { role: 'system', content: INVOICE_SYSTEM_PROMPT },
                 {
                     role: 'user',
                     content: [
                         {
                             type: 'text',
-                            text: 'Lee esta factura o nota de entrega de proveedor y extrae todos los artículos, cantidades, bultos/unidades y costos en el JSON indicado.',
+                            text: `${INVOICE_SYSTEM_PROMPT}\n\nLee esta factura o nota de entrega de proveedor y devuelve el JSON indicado.`,
                         },
                         {
                             type: 'image_url',
