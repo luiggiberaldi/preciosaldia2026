@@ -2,7 +2,11 @@
 // Corre en AWS Virginia (iad1) para evitar el bloqueo geográfico de Groq desde Venezuela
 // y reutiliza las mismas GROQ_KEYS rotativas del proyecto.
 
-const INVOICE_VISION_MODEL = process.env.AI_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+const VISION_MODELS = [
+    ...(process.env.AI_VISION_MODEL ? [process.env.AI_VISION_MODEL] : []),
+    'qwen/qwen3.8-27b',
+    'meta-models/muse-spark-open',
+];
 const MAX_IMAGE_DATA_URI_CHARS = 5_500_000; // ~4 MB base64
 const GROQ_TIMEOUT_MS = 25_000;
 
@@ -169,77 +173,82 @@ export default async function handler(req, res) {
             return res.status(503).json({ error: 'El lector de facturas con IA no tiene llaves configuradas.' });
         }
 
-        const payload = JSON.stringify({
-            model: INVOICE_VISION_MODEL,
-            temperature: 0.1,
-            max_tokens: 2048,
-            messages: [
-                {
-                    role: 'user',
-                    content: [
-                        {
-                            type: 'text',
-                            text: `${INVOICE_SYSTEM_PROMPT}\n\nLee esta factura o nota de entrega de proveedor y devuelve el JSON indicado.`,
-                        },
-                        {
-                            type: 'image_url',
-                            image_url: { url: imageDataUri },
-                        },
-                    ],
-                },
-            ],
-        });
-
         const startIndex = Math.trunc(Math.random() * keysList.length);
         let lastStatus = 503;
 
-        for (let attempt = 0; attempt < keysList.length; attempt++) {
-            const apiKey = keysList[(startIndex + attempt) % keysList.length];
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
-            let response;
-            try {
-                response = await fetch(`${aiBaseUrl}/chat/completions`, {
-                    method: 'POST',
-                    headers: {
-                        Authorization: `Bearer ${apiKey}`,
-                        'Content-Type': 'application/json',
+        for (const modelId of VISION_MODELS) {
+            const payload = JSON.stringify({
+                model: modelId,
+                temperature: 0.1,
+                max_tokens: 2048,
+                messages: [
+                    {
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'text',
+                                text: `${INVOICE_SYSTEM_PROMPT}\n\nLee esta factura o nota de entrega de proveedor y devuelve el JSON indicado.`,
+                            },
+                            {
+                                type: 'image_url',
+                                image_url: { url: imageDataUri },
+                            },
+                        ],
                     },
-                    body: payload,
-                    signal: controller.signal,
-                });
-            } catch {
-                clearTimeout(timer);
-                lastStatus = 503;
-                continue;
-            }
-            clearTimeout(timer);
-
-            if (response.status === 429 || response.status === 401 || response.status === 403 || response.status >= 500) {
-                lastStatus = response.status;
-                continue;
-            }
-
-            if (!response.ok) {
-                return res.status(502).json({
-                    error: 'No se pudo interpretar la foto de la factura. Intenta tomarla con mejor luz y enfoque.',
-                });
-            }
-
-            const data = await response.json();
-            const content = data?.choices?.[0]?.message?.content || '';
-            const parsed = extractJson(content);
-            if (!parsed) {
-                return res.status(502).json({
-                    error: 'La IA no devolvió una tabla legible. Intenta acercar un poco más la cámara a los productos.',
-                });
-            }
-
-            return res.status(200).json({
-                success: true,
-                invoice: normalizeInvoice(parsed),
-                model: INVOICE_VISION_MODEL,
+                ],
             });
+
+            let tryNextModel = false;
+
+            for (let attempt = 0; attempt < keysList.length; attempt++) {
+                const apiKey = keysList[(startIndex + attempt) % keysList.length];
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
+                let response;
+                try {
+                    response = await fetch(`${aiBaseUrl}/chat/completions`, {
+                        method: 'POST',
+                        headers: {
+                            Authorization: `Bearer ${apiKey}`,
+                            'Content-Type': 'application/json',
+                        },
+                        body: payload,
+                        signal: controller.signal,
+                    });
+                } catch {
+                    clearTimeout(timer);
+                    lastStatus = 503;
+                    continue;
+                }
+                clearTimeout(timer);
+
+                if (response.status === 429 || response.status === 401 || response.status === 403 || response.status >= 500) {
+                    lastStatus = response.status;
+                    continue;
+                }
+
+                if (!response.ok) {
+                    // Modelo no disponible o deprecado (400/404): pasar al siguiente modelo de visión
+                    tryNextModel = true;
+                    break;
+                }
+
+                const data = await response.json();
+                const content = data?.choices?.[0]?.message?.content || '';
+                const parsed = extractJson(content);
+                if (!parsed) {
+                    tryNextModel = true;
+                    break;
+                }
+
+                return res.status(200).json({
+                    success: true,
+                    invoice: normalizeInvoice(parsed),
+                    model: modelId,
+                });
+            }
+
+            if (!tryNextModel) break;
         }
 
         return res.status(lastStatus === 429 ? 429 : 503).json({
