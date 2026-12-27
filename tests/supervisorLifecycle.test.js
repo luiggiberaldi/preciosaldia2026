@@ -60,7 +60,8 @@ describe('Supervisor lifecycle guardrails', () => {
                 || isSalesSyncDocId(doc.doc_id)
                 || isProductsSyncDocId(doc.doc_id)
                 || isSupplierInvoicesSyncDocId(doc.doc_id)`);
-        expect(monitorSync).toContain(".in('doc_id', targetDocIds)");
+        expect(monitorSync).toContain('const chunkIds = targetDocIds.slice(i, i + MONITOR_PULL_CHUNK_SIZE);');
+        expect(monitorSync).toContain(".in('doc_id', chunkIds)");
         expect(monitorSync).not.toContain(".in('doc_id', SUPERVISOR_SYNC_KEYS)");
         expect(cloudSync).toContain('forceSyncAllPOSData(deviceId, false)');
         expect(cloudSync).not.toContain('forceSyncAllPOSData(deviceId, true)');

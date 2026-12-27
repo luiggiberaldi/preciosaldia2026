@@ -539,3 +539,12 @@ mostraba $0 aunque la caja había confirmado las 8 compras: invitaba a cargarlas
 **Verificación:** 6 pruebas nuevas (`supervisorCommandQueue.test.js` 5, `supervisorLocalQueueBanner.test.jsx` 1); cola y supervisor 80/80.
 **Pendiente del operador:** en el equipo del supervisor de Bodega mani, aceptar el aviso de nueva versión o recargar.
 **Descartado:** `device_pairings` 401 vienen de robots y de las comprobaciones de Vercel al publicar; las subidas de imágenes que fallan son de otra caja (Barquisimeto) sin supervisor.
+
+## 2026-12-27 — fix(supervisor): descarga por tandas, coalescing por familia y seguro de arranque
+
+**Por qué:** en el caso Bodega mani (`PDA-V2-F5D31FEFD7FC6C7DBE6632438C6D760A`), la caja acumuló 188 docs / 40.36 MB (91 bloques de ventas con 18,762 registros). Al conectar una laptop nueva de supervisor, el arranque pedía los 188 docs en una sola consulta GET (7,448 caracteres de URL), reescribía `bodega_sales_v1` en IndexedDB 91 veces (~1.5 GB de escrituras) disparando 91 recálculos, colapsando la pestaña y dejando pantalla blanca en los siguientes intentos.
+**Cambio:**
+- `src/hooks/useMonitorSync.js`: `MONITOR_PULL_CHUNK_SIZE = 12` (descarga por tandas secuenciales guardando avance/watermarks por tanda para reanudar si cae la red), `filterRedundantSupervisorDocIds` (omite `bodega_products_v1` legacy cuando ya existen shards y franjas de auditoría fuera de la ventana de 7 días), y coalescing por familia en `applyBatch` (1 lectura, merge en memoria, 1 escritura, 1 derivación de stock y 1 `app_storage_update` por tanda).
+- `src/main.jsx`: tope de 2.5 s en `migrateBusinessPhoneToLocalStorage()` para que un IndexedDB lento o trabado nunca deje `#initial-splash-overlay` en pantalla blanca.
+- `tests/monitorSyncChunkedBatch.test.jsx`: 3 pruebas nuevas cubriendo descarga por tandas, omisión de duplicados/auditoría vencida, coalescing de escrituras, reanudación tras fallo de red y compatibilidad legacy.
+**Verificación:** 68 suites de supervisor (774/774 pruebas en verde tras ajustar el guard estático en `tests/supervisorLifecycle.test.js`), 9 suites de monitor/arranque (51/51 en verde, incluidas las 3 nuevas en `tests/monitorSyncChunkedBatch.test.jsx`), `eslint` y `typecheck` con 0 errores y `bun run build` de producción exitoso. Publicado en `main`.

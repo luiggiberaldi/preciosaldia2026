@@ -45,7 +45,9 @@ import {
 import {
     AUDIT_SYNC_BASE_KEY,
     isAuditSyncDocId,
+    isAuditSlotInWindow,
     mergeAuditSyncDoc,
+    parseAuditSyncDocId,
 } from '../utils/auditSyncFamily';
 
 // Plan de stock delta: el catálogo del monitor es una VISTA derivada — el
@@ -89,6 +91,10 @@ export const SYNC_NOTIFY_COALESCE_MS = 2_000;
 // pull incremental al volver.
 export const MONITOR_HIDDEN_RELEASE_MS = 120_000;
 
+// Tamaño máximo de cada tanda de descarga desde `sync_documents`: evita URLs
+// gigantes (>8 KB) y respuestas de decenas de MB en un solo viaje.
+export const MONITOR_PULL_CHUNK_SIZE = 12;
+
 /** Docs que el supervisor puede bajar (allowlist + familias por prefijo, SEC-002). */
 export function isAllowedSupervisorDocId(docId) {
     return SUPERVISOR_SYNC_KEYS.includes(docId)
@@ -97,6 +103,24 @@ export function isAllowedSupervisorDocId(docId) {
         || isSupplierInvoicesSyncDocId(docId)
         || isPurchasesSyncDocId(docId)
         || isAuditSyncDocId(docId);
+}
+
+/**
+ * Descarta documentos redundantes o fuera de ventana antes de descargarlos:
+ * el legacy de productos cuando ya existen shards, y franjas de auditoría
+ * vencidas que igual se recortan al aplicar.
+ */
+export function filterRedundantSupervisorDocIds(docIds, now = Date.now()) {
+    const list = Array.isArray(docIds) ? docIds : [];
+    const hasProductShards = list.some(
+        (id) => isProductsSyncDocId(id) && id !== PRODUCTS_SYNC_BASE_KEY,
+    );
+    return list.filter((id) => {
+        if (hasProductShards && id === PRODUCTS_SYNC_BASE_KEY) return false;
+        const auditSlot = parseAuditSyncDocId(id);
+        if (auditSlot !== null && !isAuditSlotInWindow(auditSlot, now)) return false;
+        return true;
+    });
 }
 
 // ¿Existe la tabla de avisos en el servidor? Se averigua una vez por sesión:
@@ -360,14 +384,13 @@ export function useMonitorSync(pairedDeviceId) {
     };
 
     const applyBatch = async (docs, lifecycleId = lifecycleRef.current, { source = 'pull' } = {}) => {
-        let applied = 0;
-        let rejected = 0;
-        for (const doc of docs || []) {
-            if (!isActiveLifecycle(lifecycleId)) break;
+        if (!docs || docs.length === 0) return { applied: 0, rejected: 0 };
+
+        if (docs.length === 1) {
+            const doc = docs[0];
+            if (!isActiveLifecycle(lifecycleId)) return { applied: 0, rejected: 0 };
             try {
                 const result = await enqueueDocApplication(doc, lifecycleId);
-                if (result.applied) applied += 1;
-                if (result.rejected && !result.stale) rejected += 1;
                 if (isActiveLifecycle(lifecycleId)) {
                     recordDiagnostics({
                         type: 'echo',
@@ -379,12 +402,274 @@ export function useMonitorSync(pairedDeviceId) {
                         error: result.error || null,
                     });
                 }
+                return {
+                    applied: result.applied ? 1 : 0,
+                    rejected: result.rejected && !result.stale ? 1 : 0,
+                };
             } catch (error) {
-                rejected += 1;
                 console.warn('[MonitorSync] Error aplicando documento:', error?.message ?? error);
+                return { applied: 0, rejected: 1 };
             }
         }
-        return { applied, rejected };
+
+        // Esperar cualquier aplicación en vuelo (p. ej. Realtime) de los mismos docs.
+        const inFlight = docs
+            .map((doc) => documentQueuesRef.current.get(String(doc?.doc_id || '__unknown__')))
+            .filter(Boolean);
+        if (inFlight.length > 0) await Promise.allSettled(inFlight);
+        if (!isActiveLifecycle(lifecycleId)) return { applied: 0, rejected: 0 };
+
+        let rejected = 0;
+        const localDocs = [];
+        const salesDocs = [];
+        const productsDocs = [];
+        const supplierInvoicesDocs = [];
+        const purchasesDocs = [];
+        const auditDocs = [];
+        const otherStoreDocs = [];
+        const seenUpdatedAt = new Map();
+
+        for (const doc of docs) {
+            if (!isActiveLifecycle(lifecycleId)) break;
+            const docId = doc?.doc_id;
+            const collection = doc?.collection;
+            const envelope = readSyncEnvelope(doc?.data);
+
+            const rejectEntry = (error, stale = false) => {
+                if (!stale) rejected += 1;
+                if (isActiveLifecycle(lifecycleId)) {
+                    recordDiagnostics({
+                        type: 'echo',
+                        docId: docId ?? null,
+                        updatedAt: envelope?.updatedAt ?? doc?.updated_at ?? null,
+                        receivedAt: new Date().toISOString(),
+                        source,
+                        applied: false,
+                        error: error || null,
+                    });
+                }
+            };
+
+            if (!envelope.valid) {
+                rejectEntry(envelope.error);
+                continue;
+            }
+
+            const isSalesFamily = isSalesSyncDocId(docId);
+            const isProductsFamily = isProductsSyncDocId(docId);
+            const isSupplierInvoicesFamily = isSupplierInvoicesSyncDocId(docId);
+            const isPurchasesFamily = isPurchasesSyncDocId(docId);
+            const isAuditFamily = isAuditSyncDocId(docId);
+            const contractKey = isSalesFamily ? SALES_SYNC_BASE_KEY
+                : isProductsFamily ? PRODUCTS_SYNC_BASE_KEY
+                : isSupplierInvoicesFamily ? SUPPLIER_INVOICES_SYNC_BASE_KEY
+                : isPurchasesFamily ? PURCHASES_SYNC_BASE_KEY
+                : isAuditFamily ? AUDIT_SYNC_BASE_KEY : docId;
+            const validation = validateSupervisorSyncDocument(contractKey, envelope.payload);
+            if (!validation.valid) {
+                rejectEntry(validation.error);
+                continue;
+            }
+
+            if (!['store', 'local'].includes(collection)) {
+                rejectEntry(`Colección remota rechazada: ${collection}`);
+                continue;
+            }
+
+            const incomingUpdatedAt = envelope.updatedAt || doc?.updated_at || null;
+            const metadataKey = getSyncMetadataKey(docId);
+            const previousUpdatedAt = seenUpdatedAt.has(metadataKey)
+                ? seenUpdatedAt.get(metadataKey)
+                : localStorage.getItem(metadataKey);
+            if (!isNewerSyncDocument(incomingUpdatedAt, previousUpdatedAt)) {
+                rejectEntry('Documento antiguo o repetido', true);
+                continue;
+            }
+            if (incomingUpdatedAt) seenUpdatedAt.set(metadataKey, incomingUpdatedAt);
+
+            const entry = {
+                doc,
+                docId,
+                collection,
+                envelope,
+                payload: envelope.payload,
+                updatedAt: incomingUpdatedAt,
+                metadataKey,
+            };
+
+            if (collection === 'local') localDocs.push(entry);
+            else if (isSalesFamily) salesDocs.push(entry);
+            else if (isProductsFamily) productsDocs.push(entry);
+            else if (isSupplierInvoicesFamily) supplierInvoicesDocs.push(entry);
+            else if (isPurchasesFamily) purchasesDocs.push(entry);
+            else if (isAuditFamily) auditDocs.push(entry);
+            else otherStoreDocs.push(entry);
+        }
+
+        if (!isActiveLifecycle(lifecycleId)) return { applied: 0, rejected };
+
+        const appliedEntries = [];
+        const saveWatermarks = (entries) => {
+            for (const entry of entries) {
+                if (entry.updatedAt) localStorage.setItem(entry.metadataKey, entry.updatedAt);
+            }
+        };
+
+        await runWithoutEco(async () => {
+            if (!isActiveLifecycle(lifecycleId)) return;
+
+            for (const entry of localDocs) {
+                if (!isActiveLifecycle(lifecycleId)) return;
+                try {
+                    const stringPayload = typeof entry.payload === 'string'
+                        ? entry.payload
+                        : JSON.stringify(entry.payload);
+                    localStorage.setItem(entry.docId, stringPayload);
+                    saveWatermarks([entry]);
+                    window.dispatchEvent(new StorageEvent('storage', {
+                        key: entry.docId,
+                        newValue: stringPayload,
+                        storageArea: localStorage,
+                    }));
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: entry.docId, source: 'remote' } }));
+                    appliedEntries.push(entry);
+                } catch (error) {
+                    rejected += 1;
+                    console.warn('[MonitorSync] Error aplicando documento local:', error?.message ?? error);
+                }
+            }
+
+            let salesApplied = false;
+            let mergedSales = null;
+            if (salesDocs.length > 0 && isActiveLifecycle(lifecycleId)) {
+                try {
+                    mergedSales = await localforage.getItem(SALES_SYNC_BASE_KEY);
+                    for (const entry of salesDocs) {
+                        mergedSales = mergeSalesSyncDoc(mergedSales, entry.docId, entry.payload);
+                    }
+                    if (!isActiveLifecycle(lifecycleId)) return;
+                    await localforage.setItem(SALES_SYNC_BASE_KEY, mergedSales);
+                    saveWatermarks(salesDocs);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: SALES_SYNC_BASE_KEY, source: 'remote' } }));
+                    appliedEntries.push(...salesDocs);
+                    salesApplied = true;
+                } catch (error) {
+                    rejected += salesDocs.length;
+                    mergedSales = null;
+                    console.warn('[MonitorSync] Error aplicando lote de ventas:', error?.message ?? error);
+                }
+            }
+
+            if (productsDocs.length > 0 && isActiveLifecycle(lifecycleId)) {
+                try {
+                    let baseline = await localforage.getItem(PRODUCTS_STOCK_BASELINE_KEY);
+                    const localSales = salesApplied ? mergedSales : await localforage.getItem(SALES_SYNC_BASE_KEY);
+                    for (const entry of productsDocs) {
+                        baseline = applyProductsDocToBaseline(
+                            baseline,
+                            entry.docId,
+                            entry.payload,
+                            { stockAsOf: entry.envelope.stockAsOf ?? null },
+                        );
+                    }
+                    if (!isActiveLifecycle(lifecycleId)) return;
+                    await localforage.setItem(PRODUCTS_STOCK_BASELINE_KEY, baseline);
+                    await localforage.setItem(PRODUCTS_KEY, deriveProductsFromBaseline(baseline, localSales));
+                    saveWatermarks(productsDocs);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: PRODUCTS_KEY, source: 'remote' } }));
+                    appliedEntries.push(...productsDocs);
+                } catch (error) {
+                    rejected += productsDocs.length;
+                    console.warn('[MonitorSync] Error aplicando lote de productos:', error?.message ?? error);
+                }
+            } else if (salesApplied && isActiveLifecycle(lifecycleId)) {
+                await rederiveProductsFromBaseline(mergedSales);
+            }
+
+            if (supplierInvoicesDocs.length > 0 && isActiveLifecycle(lifecycleId)) {
+                try {
+                    let mergedInvoices = await localforage.getItem(SUPPLIER_INVOICES_SYNC_BASE_KEY);
+                    for (const entry of supplierInvoicesDocs) {
+                        mergedInvoices = mergeSupplierInvoicesSyncDoc(mergedInvoices, entry.docId, entry.payload);
+                    }
+                    if (!isActiveLifecycle(lifecycleId)) return;
+                    await localforage.setItem(SUPPLIER_INVOICES_SYNC_BASE_KEY, mergedInvoices);
+                    saveWatermarks(supplierInvoicesDocs);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: SUPPLIER_INVOICES_SYNC_BASE_KEY, source: 'remote' } }));
+                    appliedEntries.push(...supplierInvoicesDocs);
+                } catch (error) {
+                    rejected += supplierInvoicesDocs.length;
+                    console.warn('[MonitorSync] Error aplicando lote de facturas:', error?.message ?? error);
+                }
+            }
+
+            if (purchasesDocs.length > 0 && isActiveLifecycle(lifecycleId)) {
+                try {
+                    let mergedPurchases = await localforage.getItem(PURCHASES_SYNC_BASE_KEY);
+                    for (const entry of purchasesDocs) {
+                        mergedPurchases = mergePurchasesSyncDoc(mergedPurchases, entry.docId, entry.payload);
+                    }
+                    if (!isActiveLifecycle(lifecycleId)) return;
+                    await localforage.setItem(PURCHASES_SYNC_BASE_KEY, mergedPurchases);
+                    saveWatermarks(purchasesDocs);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: PURCHASES_SYNC_BASE_KEY, source: 'remote' } }));
+                    appliedEntries.push(...purchasesDocs);
+                } catch (error) {
+                    rejected += purchasesDocs.length;
+                    console.warn('[MonitorSync] Error aplicando lote de compras:', error?.message ?? error);
+                }
+            }
+
+            if (auditDocs.length > 0 && isActiveLifecycle(lifecycleId)) {
+                try {
+                    let mergedAudit = await localforage.getItem(AUDIT_SYNC_BASE_KEY);
+                    for (const entry of auditDocs) {
+                        mergedAudit = mergeAuditSyncDoc(mergedAudit, entry.docId, entry.payload, {
+                            replaceSlot: true,
+                            trimToWindow: true,
+                        });
+                    }
+                    if (!isActiveLifecycle(lifecycleId)) return;
+                    await localforage.setItem(AUDIT_SYNC_BASE_KEY, mergedAudit);
+                    saveWatermarks(auditDocs);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: AUDIT_SYNC_BASE_KEY, source: 'remote' } }));
+                    appliedEntries.push(...auditDocs);
+                } catch (error) {
+                    rejected += auditDocs.length;
+                    console.warn('[MonitorSync] Error aplicando lote de auditoría:', error?.message ?? error);
+                }
+            }
+
+            for (const entry of otherStoreDocs) {
+                if (!isActiveLifecycle(lifecycleId)) return;
+                try {
+                    await localforage.setItem(entry.docId, entry.payload);
+                    saveWatermarks([entry]);
+                    window.dispatchEvent(new CustomEvent('app_storage_update', { detail: { key: entry.docId, source: 'remote' } }));
+                    appliedEntries.push(entry);
+                } catch (error) {
+                    rejected += 1;
+                    console.warn('[MonitorSync] Error aplicando documento:', error?.message ?? error);
+                }
+            }
+        });
+
+        if (isActiveLifecycle(lifecycleId)) {
+            const receivedAt = new Date().toISOString();
+            for (const entry of appliedEntries) {
+                recordDiagnostics({
+                    type: 'echo',
+                    docId: entry.docId ?? null,
+                    updatedAt: entry.updatedAt ?? entry.doc?.updated_at ?? null,
+                    receivedAt,
+                    source,
+                    applied: true,
+                    error: null,
+                });
+            }
+        }
+
+        return { applied: appliedEntries.length, rejected };
     };
 
     const handleRemotePairingChange = async () => {
@@ -608,55 +893,80 @@ export function useMonitorSync(pairedDeviceId) {
             let targetDocIds;
             if (Array.isArray(docIds)) {
                 targetDocIds = docIds.filter((docId) => isAllowedSupervisorDocId(docId));
-            } else if (full) {
+            } else if (full && lastSyncRef.current !== null) {
                 targetDocIds = allowedDocs.map((doc) => doc.doc_id);
             } else {
                 // El payload pesado se solicita únicamente para documentos
-                // realmente modificados (watermark por documento).
+                // realmente modificados (watermark por documento). En un primer
+                // arranque interrumpido (full && sin lastSync), los docs cuya
+                // tanda ya se persistió conservan su watermark y se omiten al
+                // reintentar.
                 targetDocIds = getChangedSyncDocumentIds(
                     allowedDocs,
                     (docId) => localStorage.getItem(getSyncMetadataKey(docId)),
                 );
-
-                if (targetDocIds.length === 0) {
-                    recordDiagnostics({
-                        type: 'pull', at: new Date().toISOString(), source, docs: 0, bytes: 0, full,
-                    });
-                    return { ok: true, applied: 0, rejected: 0, skipped: true, reason: 'Sin cambios remotos' };
-                }
             }
 
-            let docs = [];
-            if (targetDocIds.length > 0) {
+            targetDocIds = filterRedundantSupervisorDocIds(targetDocIds);
+
+            if (targetDocIds.length === 0) {
+                recordDiagnostics({
+                    type: 'pull', at: new Date().toISOString(), source, docs: 0, bytes: 0, full,
+                });
+                return { ok: true, applied: 0, rejected: 0, skipped: true, reason: 'Sin cambios remotos' };
+            }
+
+            let totalDocs = 0;
+            let pulledBytes = 0;
+            let totalApplied = 0;
+            let totalRejected = 0;
+
+            for (let i = 0; i < targetDocIds.length; i += MONITOR_PULL_CHUNK_SIZE) {
+                if (!isActiveLifecycle(lifecycleId)) {
+                    return { ok: false, skipped: true, error: 'Ciclo de sincronización obsoleto' };
+                }
+                const chunkIds = targetDocIds.slice(i, i + MONITOR_PULL_CHUNK_SIZE);
                 const { data, error } = await supabaseCloud
                     .from('sync_documents')
                     .select('collection, doc_id, data, updated_at')
                     .eq('device_id', pairedDeviceId)
                     .in('collection', ['store', 'local'])
-                    .in('doc_id', targetDocIds);
+                    .in('doc_id', chunkIds);
                 if (error) throw error;
-                docs = data || [];
+                if (!isActiveLifecycle(lifecycleId)) {
+                    return { ok: false, skipped: true, error: 'Ciclo de sincronización obsoleto' };
+                }
+                const chunkDocs = data || [];
+                totalDocs += chunkDocs.length;
+                pulledBytes += chunkDocs.reduce((sum, doc) => {
+                    const raw = doc?.data == null ? '' : JSON.stringify(doc.data);
+                    return sum + raw.length;
+                }, 0);
+
+                // Guardar cada tanda y sus watermarks de inmediato: si se corta
+                // la red más adelante, el reintento retoma desde aquí.
+                const batch = await applyBatch(chunkDocs, lifecycleId, { source });
+                totalApplied += batch.applied;
+                totalRejected += batch.rejected;
+            }
+
+            if (!isActiveLifecycle(lifecycleId)) {
+                return { ok: false, skipped: true, error: 'Ciclo de sincronización obsoleto' };
             }
 
             // Telemetría de egress: bytes del payload real bajado en este pull
             // (el panel los pinta: completo ~MB vs incremental ~0 B).
-            const pulledBytes = docs.reduce((sum, doc) => {
-                const raw = doc?.data == null ? '' : JSON.stringify(doc.data);
-                return sum + raw.length;
-            }, 0);
             recordDiagnostics({
                 type: 'pull',
                 at: new Date().toISOString(),
                 source,
-                docs: docs.length,
+                docs: totalDocs,
                 bytes: pulledBytes,
                 full,
             });
 
-            const batch = await applyBatch(docs, lifecycleId, { source });
-            if (!isActiveLifecycle(lifecycleId)) return { ok: false, skipped: true, error: 'Ciclo de sincronización obsoleto' };
-            if (batch.applied > 0) updateLastSync(new Date());
-            return { ok: true, ...batch };
+            if (totalApplied > 0) updateLastSync(new Date());
+            return { ok: true, applied: totalApplied, rejected: totalRejected };
         })();
 
         recoveryPullInFlightRef.current = pull;

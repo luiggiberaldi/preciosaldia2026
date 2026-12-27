@@ -169,11 +169,26 @@ function AppRouter() {
 
 const root = ReactDOM.createRoot(document.getElementById('root'));
 
-migrateBusinessPhoneToLocalStorage()
+// Seguro anti-pantalla blanca: si IndexedDB quedó lento o trabado tras un
+// cierre brusco, React arranca igual al vencer este plazo.
+const STARTUP_MIGRATION_TIMEOUT_MS = 2500;
+let startupTimeoutId;
+const startupMigration = Promise.race([
+  migrateBusinessPhoneToLocalStorage(),
+  new Promise((resolve) => {
+    startupTimeoutId = setTimeout(() => {
+      console.warn('[Migration] Tiempo de espera agotado al leer IndexedDB; arrancando la app sin bloquear.');
+      resolve(null);
+    }, STARTUP_MIGRATION_TIMEOUT_MS);
+  }),
+]);
+
+startupMigration
   .catch((error) => {
     console.error('[Migration] No se pudo recuperar el teléfono del negocio:', error);
   })
   .finally(() => {
+    clearTimeout(startupTimeoutId);
     root.render(
       <React.StrictMode>
         <ToastProvider>
